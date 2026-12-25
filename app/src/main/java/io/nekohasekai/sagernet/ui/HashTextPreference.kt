@@ -1,0 +1,40 @@
+package app.sinokvpn.mobile.ui
+
+import app.sinokvpn.mobile.utils.ru
+
+import android.content.Context
+import androidx.preference.EditTextPreference
+import androidx.preference.PreferenceViewHolder
+import app.sinokvpn.mobile.R
+import app.sinokvpn.mobile.SagerNet
+import android.content.res.ColorStateList
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.widget.ImageButton
+
+class HashTextPreference(context: Context) : EditTextPreference(context) {
+    init { widgetLayoutResource = R.layout.qmobile_hash_copy }
+    private var originalTitle: String? = null
+    fun setCheckStatus(status: String?) {
+        val base=originalTitle ?: title.toString().also { originalTitle=it }
+        val label=when(status) {
+            null, ru("В очереди"), ru("Проверяется…"), "Остановлено" -> null
+            ru("TURN доступен"), "Звонок доступен" -> ru("доступен")
+            ru("Не удалось проверить"), "Нет ответа проверки" -> ru("не проверен")
+            else -> ru("недоступен")
+        }
+        title=if(label==null) base else SpannableString("$base $label").apply {
+            setSpan(ForegroundColorSpan(MobilePalette.accent(context)),base.length+1,length,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+    override fun onBindViewHolder(holder: PreferenceViewHolder) {
+        super.onBindViewHolder(holder)
+        (holder.findViewById(R.id.hash_copy) as? ImageButton)?.apply {
+            imageTintList=ColorStateList.valueOf(MobilePalette.accent(context))
+            isEnabled = !text.isNullOrBlank()
+            alpha=if(isEnabled) 1f else .35f
+            setOnClickListener { text?.takeIf(String::isNotBlank)?.let { SagerNet.trySetPrimaryClip(it) } }
+        }
+    }
+}
