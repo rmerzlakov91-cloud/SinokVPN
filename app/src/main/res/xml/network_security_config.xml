@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Old Android stores lack newer roots: 7.0 has no ISRG Root X1 (VK Teams, subscriptions, panels), 10 has no GlobalSign Root R46. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system"/>
+            <certificates src="@raw/native_roots"/>
+        </trust-anchors>
+    </base-config>
+    <!-- GitHub raw/download redirects use Let's Encrypt; Android before 7.1.1 lacks ISRG Root X1.
+         https://letsencrypt.org/docs/certificate-compatibility/ -->
+    <domain-config>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
+        <trust-anchors>
+            <certificates src="system"/>
+            <certificates src="@raw/native_roots"/>
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

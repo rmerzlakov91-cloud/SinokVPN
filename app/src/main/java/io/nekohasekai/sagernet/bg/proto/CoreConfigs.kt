@@ -1,0 +1,220 @@
+package app.sinokvpn.mobile.bg.proto
+
+import app.sinokvpn.mobile.database.DataStore
+import app.sinokvpn.mobile.database.ProxyEntity
+import app.sinokvpn.mobile.database.ProxyGroup
+import app.sinokvpn.mobile.database.RouteManager
+import app.sinokvpn.mobile.database.SagerDatabase
+import app.sinokvpn.mobile.database.SettingsMapper
+import app.sinokvpn.mobile.outbound.Outbound
+import app.sinokvpn.mobile.outbound.config.ChainStepBuild
+import app.sinokvpn.mobile.outbound.config.ConfigGenerator
+import app.sinokvpn.mobile.outbound.config.GeneratedConfig
+import app.sinokvpn.mobile.outbound.config.GeneratorSettings
+import app.sinokvpn.mobile.outbound.config.PortLease
+import app.sinokvpn.mobile.outbound.config.ProfileProvider
+import app.sinokvpn.mobile.outbound.config.RoutingInput
+import app.sinokvpn.mobile.outbound.config.TestCandidate
+import app.sinokvpn.mobile.route.RouteDns
+import app.sinokvpn.mobile.route.RouteProfile
+import app.sinokvpn.mobile.scan.EndpointSources
+
+/**
+ * The config generator wired to the app: profiles come from the profile table, the settings and the build-time
+ * globals from DataStore through [SettingsMapper], the route profile of the profile's group and the rule-set list from
+ * RouteManager (main configs only; test configs read only the current profile's own DNS), the landing / front proxy
+ * from the profile's group.
+ */
+object CoreConfigs {
+
+    /** Stored profiles by id, each row parsed once per generation; group pairs resolved once per profile id too. */
+    private class DatabaseProfiles(private val geoFallback: app.sinokvpn.mobile.outbound.json.JsonObject = app.sinokvpn.mobile.outbound.json.JsonObject(),
+                                   private val forTest: Boolean = false, private val diagnostic: Boolean = false) : ProfileProvider {
+        private val cache = HashMap<Long, Outbound?>()
+        private val groupCache = HashMap<Long, Pair<Long, Long>>()
+        override fun get(id: Long): Outbound? = cache.getOrPut(id) {
+            app.sinokvpn.mobile.database.ProfileManager.getProfile(id)?.let {
+                if (diagnostic) return@let it.outbound
+                // A profile that takes its address from an IP list is handed out as a copy dialing it.
+                val stored = it.outbound
+                val applied = EndpointSources.apply(it)
+                if (applied !== stored) applied else prepareOutbound(it, geoFallback, forTest)
+            }
+        }
+        override fun groupProxies(profileId: Long): Pair<Long, Long> = groupCache.getOrPut(profileId) {
+            val groupId = SagerDatabase.proxyDao.getById(profileId)?.groupId ?: -1L
+            if (groupId > 0) CoreConfigs.groupProxies(groupId).let { it.first to it.second } else -1L to -1L
+        }
+    }
+
+    /** Geo sources belong to the subscription even when its routing switch is off. */
+    fun prepareOutbound(profile: ProxyEntity, fallback: app.sinokvpn.mobile.outbound.json.JsonObject = app.sinokvpn.mobile.outbound.json.JsonObject(),
+                        forTest: Boolean = false): Outbound {
+        val outbound = profile.outbound
+        if (outbound !is app.sinokvpn.mobile.outbound.types.Custom || !outbound.isXrayFullConfig()) return outbound
+        val options = SagerDatabase.groupDao.getById(profile.groupId)?.subOptions
+        val document = options?.takeIf { it.routingProvider.isNotBlank() }?.let {
+            app.sinokvpn.mobile.route.ProviderRouteProfiles.sourceDocument(it.providerRouting, it.providerRoutingProfiles)
+        }?.takeIf { it.isNotEmpty() } ?: fallback
+        return app.sinokvpn.mobile.outbound.types.Custom().apply {
+            parseFromJson(outbound.exportToJson())
+            config = app.sinokvpn.mobile.route.ProviderGeoAssets.xrayConfig(document, config, forTest)
+        }
+    }
+
+    /** [dns]: the routing profile's own DNS, null for the global one; [settings] must be mapped with the same. */
+    fun generator(
+        routing: RoutingInput = RoutingInput.DEFAULT,
+        settings: GeneratorSettings = SettingsMapper.generatorSettings(),
+        dns: RouteDns? = null,
+    ): ConfigGenerator = ConfigGenerator(DatabaseProfiles(), settings, SettingsMapper.buildContext(dns), routing)
+
+    /**
+     * The main config of [profile]; throws with the generator's message when it cannot be built. [deferRuleSets]
+     * is GeneratorSettings.deferRuleSets, for a start the user let go without its rule-sets. A config that will run
+     * leases its bridge ports to [ports] (ConfigGenerator.build). [route] is the routing profile of the profile's group.
+     */
+    fun buildMain(
+        profile: ProxyEntity,
+        deferRuleSets: Boolean = false,
+        ports: PortLease? = null,
+        route: RouteProfile = RouteManager.routeFor(profile.groupId),
+    ): GeneratedConfig {
+        val group = SagerDatabase.groupDao.getById(profile.groupId)
+        val options = group?.subOptions
+        if (options != null && options.routingProvider.isNotBlank() && options.providerRoutingEnabled && route.id == RouteManager.current().id) {
+            try {
+                return buildMainWith(profile, deferRuleSets, ports, route)
+            } catch (e: Exception) {
+                // A provider profile that cannot be used must not cost the connection: the subscription's own
+                // routing goes off and the client's takes over, as when it was never enabled. Kept on when the
+                // profile fails anyway, as the provider's routing was not the cause then.
+                group.subOptions = options.copy(providerRoutingEnabled = false)
+                SagerDatabase.groupDao.update(group)
+                val fallback = runCatching { buildMainWith(profile, deferRuleSets, ports, route) }
+                if (fallback.isFailure) {
+                    group.subOptions = options
+                    SagerDatabase.groupDao.update(group)
+                    throw e
+                }
+                moe.matsuri.nb4a.utils.CoreLog.write("[Warning] Happ / Incy routing of \"${group.name}\" is unavailable (${e.message}); turned off, the client's routing is used")
+                return fallback.getOrThrow()
+            }
+        }
+        return buildMainWith(profile, deferRuleSets, ports, route)
+    }
+
+    fun buildRuleTest(profile: ProxyEntity, route: RouteProfile, inbound: String): GeneratedConfig =
+        buildMainWith(profile, deferRuleSets = false, ports = null, groupRoute = route, diagnostic = true, diagnosticInbound = inbound)
+
+    private fun buildMainWith(profile: ProxyEntity, deferRuleSets: Boolean, ports: PortLease?, groupRoute: RouteProfile,
+                              diagnostic: Boolean = false, diagnosticInbound: String = ""): GeneratedConfig {
+        val (landing, front, groupName) = groupProxies(profile.groupId)
+        val options = SagerDatabase.groupDao.getById(profile.groupId)?.subOptions
+        // The group's own routing profile wins over the provider's routing; the global one gives way to it.
+        val chosenRoute = groupRoute.takeIf { it.id != RouteManager.current().id && !it.is_raw }
+        val bound = options?.takeIf { it.routingProvider.isNotBlank() && it.providerRoutingEnabled }
+        val route = when {
+            diagnostic -> groupRoute.copy()
+            chosenRoute != null -> chosenRoute.copy()
+            bound?.providerRouting == "off" -> app.sinokvpn.mobile.route.RouteProfile.defaultProfile()
+            bound != null -> app.sinokvpn.mobile.route.ProviderRouting.profile(
+                app.sinokvpn.mobile.outbound.json.JsonInput.parseObjectOrNull(bound.providerRouting) ?: app.sinokvpn.mobile.outbound.json.JsonObject(), bound.routingProvider)
+            else -> RouteManager.current().copy()
+        }
+        // Provider routing below still wins over the routing profile's own DNS, which wins over Settings > DNS.
+        val dns = route.activeDns()
+        var settings = SettingsMapper.generatorSettings(dns).copy(
+            deferRuleSets = deferRuleSets,
+            // Only a config that will run has bridge ports to lease.
+            bundledRuleSets = if (ports != null) app.sinokvpn.mobile.bg.BundledRuleSets.install() else emptySet(),
+        )
+        settings = when (diagnosticInbound) {
+            "tun-in" -> settings.copy(vpnMode = true, rootMode = false)
+            "mixed-in", "http-in" -> settings.copy(vpnMode = false, rootMode = false, mixedInboundEnabled = true)
+            else -> settings
+        }
+        // The subscription's own apps (per-app-proxy) replace the user's app mode while its server runs, unless its
+        // routing is off, as the subscription's card shows it (RouteSource.of).
+        options?.takeUnless { it.providerIgnoreImport || !it.providerRoutingEnabled }?.providerApps?.let { app.sinokvpn.mobile.group.ProviderApps.fromJson(it) }?.let { apps ->
+            settings = settings.copy(
+                perAppEnabled = !apps.off, perAppBypass = apps.bypass, perAppPackages = apps.packages,
+                perAppAllowedUids = if (apps.off) emptyList() else app.sinokvpn.mobile.outbound.config.VpnAppGuard.allowedUids(
+                    app.sinokvpn.mobile.utils.PackageCache.snapshot().uidMap, apps.packages.toSet(), apps.bypass),
+            )
+        }
+        if (!diagnostic) {
+            val enabled = route.rules.filterNot { it.disabled }
+            val sites = enabled.count { it.domain.isNotEmpty() || it.domain_suffix.isNotEmpty() || it.domain_keyword.isNotEmpty() || it.domain_regex.isNotEmpty() }
+            val apps = enabled.count { it.package_name.isNotEmpty() }
+            moe.matsuri.nb4a.utils.CoreLog.write("[Info] Routing profile=${route.id} group=${profile.groupId} rules=${enabled.size} domains=$sites apps=$apps block_quic=${settings.blockQuic}")
+        }
+        var routing = SettingsMapper.routingInput(route)
+        val fullJson = profile.outbound.isXrayFullConfig()
+        val providerRouting=app.sinokvpn.mobile.route.ProviderRouting.stored(route)
+        if (!diagnostic) app.sinokvpn.mobile.route.ProviderGeoAssets.dropInstalledCopies()
+        val profiles = DatabaseProfiles(providerRouting?.second ?: app.sinokvpn.mobile.outbound.json.JsonObject(), diagnostic = diagnostic)
+        providerRouting?.let { (_, document) ->
+            if (fullJson) {
+                val tunnel = app.sinokvpn.mobile.route.ProviderRouting.settings(document,settings)
+                settings = settings.copy(remoteDns = tunnel.remoteDns, dnsPredefinedRules = tunnel.dnsPredefinedRules, fakeDns = false)
+                routing = SettingsMapper.routingInput(app.sinokvpn.mobile.route.RouteProfile.defaultProfile())
+            } else {
+                // First: a lost geo list may turn the document's direct default into the server.
+                val catalog = app.sinokvpn.mobile.route.ProviderGeoAssets.resolve(route, document, routing.catalog, localOnly = diagnostic)
+                settings = app.sinokvpn.mobile.route.ProviderRouting.settings(document, settings)
+                routing = RoutingInput(route, catalog, routing.selectors, routing.memberCheck)
+            }
+        }
+        var context = SettingsMapper.buildContext(dns)
+        if (app.sinokvpn.mobile.outbound.config.TransportIpPolicy.ipv4Only(profile.outbound, profiles, landing, front)) {
+            settings = app.sinokvpn.mobile.outbound.config.TransportIpPolicy.settings(settings)
+            context = app.sinokvpn.mobile.outbound.config.TransportIpPolicy.context(context)
+            moe.matsuri.nb4a.utils.CoreLog.write("[Info] ${profile.outbound.displayType()} uses IPv4-only tunnel and DNS; saved IPv6 preference is unchanged")
+        }
+        val generated = EndpointSources.scope {
+            ConfigGenerator(profiles, settings, context, routing).build(profile.id, landing, front, ports, groupName)
+        }
+        if (!generated.ok) error(generated.error ?: "config generation failed")
+        moe.matsuri.nb4a.utils.CoreLog.write("[Info] "+DnsDiagnostics.summary(settings,providerRouting!=null,generated.tunnelDnsLabel))
+        return generated
+    }
+
+    /** One test config for every candidate at once, each under its own group's landing / front proxy. */
+    fun buildTest(profileIds: List<Long>, ports: PortLease? = null): GeneratedConfig {
+        val groups = HashMap<Long, Triple<Long, Long, String>>()
+        val candidates = profileIds.map { id ->
+            val groupId = SagerDatabase.proxyDao.getById(id)?.groupId ?: -1L
+            val (landing, front, groupName) = groups.getOrPut(groupId) { groupProxies(groupId) }
+            TestCandidate(id, landing, front, groupName)
+        }
+        val dns = RouteManager.customDns(DataStore.currentRouteId)
+        val fallback = app.sinokvpn.mobile.route.ProviderRouting.stored(RouteManager.current())?.second
+            ?: app.sinokvpn.mobile.outbound.json.JsonObject()
+        return EndpointSources.scope {
+            ConfigGenerator(DatabaseProfiles(fallback, forTest = true), SettingsMapper.generatorSettings(dns), SettingsMapper.buildContext(dns)).buildTest(candidates, ports)
+        }
+    }
+
+    fun buildChainStepTest(hops: List<Long>, groupId: Long, ports: PortLease): ChainStepBuild {
+        val (landing, front, _) = groupProxies(groupId)
+        val dns = RouteManager.customDns(DataStore.currentRouteId)
+        val fallback = app.sinokvpn.mobile.route.ProviderRouting.stored(RouteManager.current())?.second
+            ?: app.sinokvpn.mobile.outbound.json.JsonObject()
+        return EndpointSources.scope {
+            ConfigGenerator(
+                DatabaseProfiles(fallback, forTest = true),
+                SettingsMapper.generatorSettings(dns),
+                SettingsMapper.buildContext(dns),
+            ).buildChainStepTest(hops, landing, front, ports)
+        }
+    }
+
+    /** (landing_proxy_id, front_proxy_id, name) of a group, -1 when unset (any id <= 0 is "none"). */
+    private fun groupProxies(groupId: Long): Triple<Long, Long, String> {
+        val group: ProxyGroup = (if (groupId > 0) SagerDatabase.groupDao.getById(groupId) else null) ?: return Triple(-1L, -1L, "")
+        val landing = group.landingProxyId.takeIf { it > 0 } ?: -1L
+        val front = group.frontProxyId.takeIf { it > 0 } ?: -1L
+        return Triple(landing, front, group.displayName())
+    }
+}

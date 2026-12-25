@@ -1,0 +1,130 @@
+package app.sinokvpn.mobile.ui
+
+import app.sinokvpn.mobile.utils.ru
+
+import android.content.Intent
+import android.os.Bundle
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Toast
+import androidx.appcompat.widget.Toolbar
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
+import app.sinokvpn.mobile.R
+import app.sinokvpn.mobile.deploy.DeployServer
+import app.sinokvpn.mobile.deploy.DeployStore
+import app.sinokvpn.mobile.deploy.QwdttAdmin
+import app.sinokvpn.mobile.deploy.WdttPlusAdmin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * A deployed server, as the original apps open it: the address, then its actions. qWDTT manages
+ * accesses through its admin API, CSQTT through its web panel; "Управление сервером" is the deploy editor.
+ */
+class ServerActivity : ServerScreenActivity() {
+    private lateinit var body: LinearLayout
+    private lateinit var toolbar: Toolbar
+    private var server: DeployServer? = null
+    private val ui by lazy { ServerUi(this) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(MobilePalette.background))
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(MobilePalette.screen) }
+        toolbar = Toolbar(this).apply {
+            setTitleTextColor(MobilePalette.text); setSubtitleTextColor(MobilePalette.text)
+            setNavigationIcon(R.drawable.baseline_arrow_back_24); setNavigationOnClickListener { finish() }
+            title = ru("Управление сервером")
+            // Reserves the subtitle's line: the host arriving with the server must not grow the toolbar.
+            subtitle = "\u00A0"
+        }
+        body = ui.column().apply { setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(24)) }
+        root.addView(toolbar)
+        root.addView(ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars()); view.setPadding(bars.left, bars.top, bars.right, bars.bottom); insets
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val id = intent.getStringExtra("server") ?: return finish()
+        // Drawn at once from the list in memory; the stored copy then redraws it only when it differs.
+        if (server == null) DeployStore.cached()?.firstOrNull { it.id == id }?.let { server = it; render(it) }
+        lifecycleScope.launch {
+            val loaded = withContext(Dispatchers.IO) { runCatching { DeployStore.all().firstOrNull { it.id == id } }.getOrNull() }
+            if (loaded == null) { Toast.makeText(this@ServerActivity, ru("Не удалось открыть VPS"), Toast.LENGTH_LONG).show(); finish(); return@launch }
+            if (server?.json?.toString() == loaded.json.toString()) return@launch
+            server = loaded; render(loaded)
+        }
+    }
+
+    private fun ownerConfig(server: DeployServer) {
+        val link = app.sinokvpn.mobile.deploy.DeployConfig.display(server["config"])
+        if (link.isBlank()) { Toast.makeText(this, ru("Конфиг появится после успешной установки"), Toast.LENGTH_LONG).show(); return }
+        ui.sheet(server["name"].ifBlank { server["host"] }) { sheet, _ -> sheet.addView(ui.qrRow(link)); sheet.addView(ui.linkRow(ru("Ссылка"), link, lines = 4)) }
+    }
+
+    private fun render(server: DeployServer) {
+        toolbar.subtitle = server["host"]
+        body.removeAllViews()
+        body.addView(LinearLayout(this).apply {
+            gravity = android.view.Gravity.CENTER_VERTICAL; setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8))
+            background = ui.card().background
+            addView(ui.badge(R.drawable.ic_action_dns), LinearLayout.LayoutParams(ui.dp(26), ui.dp(26)).apply { marginEnd = ui.dp(12) })
+            addView(ui.column().apply {
+                addView(ui.text(server["name"].ifBlank { server["host"] }, 16f, bold = true))
+                addView(ui.text(buildString {
+                    if (server["name"].isNotBlank()) append(server["host"]).append(" · ")
+                    append("SSH ").append(server["sshPort"])
+                    append(if (server["installed"] == "true") ru(" · установлен") else ru(" · не установлен"))
+                }, 14f, MobilePalette.muted))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        })
+        body.addView(ui.section(ru("Действия")))
+        when (server.kind) {
+            "qwdtt" -> {
+                val admin = QwdttAdmin(server)
+                body.addView(ui.tile(ru("Пользователи и подписки"), ru("Доступы, лимиты устройств и сроки действия"), R.drawable.ic_mobile_people) {
+                    if (admin.available) startActivity(Intent(this, QwdttAccessActivity::class.java).putExtra("server", server.id))
+                    else Toast.makeText(this, ru("Доступно после установки сервера из приложения"), Toast.LENGTH_LONG).show()
+                })
+            }
+            "mrtt" -> body.addView(ui.tile(ru("Конфиги MRTT"), ru("Конфиги, устройства, сроки и аккаунты сервера"), R.drawable.ic_baseline_vpn_key_24) {
+                if (app.sinokvpn.mobile.deploy.MrttAdmin(server).available) startActivity(Intent(this, QwdttAccessActivity::class.java).putExtra("server", server.id))
+                else Toast.makeText(this, ru("Доступно после установки сервера из приложения"), Toast.LENGTH_LONG).show()
+            })
+            "freeturn" -> body.addView(ui.tile(ru("Клиенты"), ru("Ссылки и WireGuard для каждого устройства"), R.drawable.ic_baseline_vpn_key_24) {
+                if (app.sinokvpn.mobile.deploy.FreeturnAdmin(server).available) startActivity(Intent(this, FreeturnClientsActivity::class.java).putExtra("server", server.id))
+                else Toast.makeText(this, ru("Доступно после установки сервера из приложения"), Toast.LENGTH_SHORT).show()
+            })
+            "csqtt" -> {
+                body.addView(ui.tile(ru("Панель сервера"), ru("Пароли, устройства и звонки в веб-панели CSQTT"), R.drawable.baseline_public_24) {
+                    startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(server.panelUrl())))
+                }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = ui.dp(8) })
+                body.addView(ui.tile(ru("Конфиг"), ru("Ссылка и QR-код подключения к этому серверу"), R.drawable.ic_baseline_vpn_key_24) { ownerConfig(server) })
+            }
+            "olcrtc" -> body.addView(ui.tile(ru("Конфиг"), ru("Ссылка и QR-код подключения к этому серверу"), R.drawable.ic_baseline_vpn_key_24) { ownerConfig(server) })
+            "wdttplus" -> listOf(
+                Triple(ru("Клиенты и сервер"), ru("Пароли, хеши, устройства, сроки и настройки сервера"), R.drawable.ic_mobile_people) to WdttPlusClientsActivity::class.java,
+                Triple(ru("Выходной IP и прокси"), ru("Прокси, WARP, WireGuard или второй сервер для выхода"), R.drawable.ic_hardware_router) to WdttPlusExitActivity::class.java,
+                Triple(ru("Резервные копии и перенос"), ru("Расписание, проверка и выгрузка копий"), R.drawable.ic_mobile_backup) to WdttPlusBackupsActivity::class.java,
+            ).forEach { (tile, screen) ->
+                body.addView(ui.tile(tile.first, tile.second, tile.third) {
+                    if (WdttPlusAdmin(server).available) startActivity(Intent(this, screen).putExtra("server", server.id))
+                    else Toast.makeText(this, ru("Доступно после установки сервера из приложения"), Toast.LENGTH_LONG).show()
+                }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = ui.dp(8) })
+            }
+        }
+        body.addView(ui.gap(10))
+        body.addView(ui.tile(ru("Управление сервером"), ru("SSH, порты, обновление и переустановка"), R.drawable.ic_mobile_settings) {
+            startActivity(Intent(this, DeployActivity::class.java).putExtra("kind", server.kind).putExtra("editServer", server.id)
+                .putExtra("directEditor", true))
+        })
+    }
+}
